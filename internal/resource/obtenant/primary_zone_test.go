@@ -288,3 +288,72 @@ func TestGenerateRestoreOptionPrimaryZone(t *testing.T) {
 		t.Fatalf("generateRestoreOption() = %q, want primary_zone=RANDOM", option)
 	}
 }
+
+func TestNonFullPrimaryZoneDrift(t *testing.T) {
+	full := &v1alpha1.LocalityType{Name: "FULL", Replica: 1, IsActive: true}
+	readonly := &v1alpha1.LocalityType{Name: "READONLY", Replica: 1, IsActive: true}
+	pools := []v1alpha1.ResourcePoolSpec{
+		{Zone: "z1", Priority: 3, Type: full},
+		{Zone: "z2", Priority: 2, Type: full},
+		{Zone: "z3", Priority: 1, Type: full},
+		{Zone: "z4", Priority: 4, Type: readonly},
+	}
+	for _, tc := range []struct {
+		primaryZone string
+		wantDrift   bool
+	}{
+		{"z4;z1;z2;z3", true},
+		{"z1;z4;z2;z3", true},
+		{"z1;z2;z3,z4", true},
+		{"z1;z2;z3;z4", false},
+		{"z1;z2;z3", false},
+	} {
+		t.Run(tc.primaryZone, func(t *testing.T) {
+			tenant := &v1alpha1.OBTenant{}
+			tenant.Spec.Pools = pools
+			tenant.Status.TenantRecordInfo.PrimaryZone = tc.primaryZone
+			m := &OBTenantManager{OBTenant: tenant}
+			priorities := m.generateStatusPriorityMap(tc.primaryZone)
+			for _, pool := range pools {
+				tenant.Status.Pools = append(tenant.Status.Pools, v1alpha1.ResourcePoolStatus{
+					ZoneList: pool.Zone, Priority: priorities[pool.Zone], Type: pool.Type,
+				})
+			}
+			if got := m.hasModifiedPrimaryZone(); got != tc.wantDrift {
+				t.Fatalf("hasModifiedPrimaryZone() = %v, want %v", got, tc.wantDrift)
+			}
+		})
+	}
+}
+
+func TestLocalityChangeWithRetainedPool(t *testing.T) {
+	for _, tc := range []struct {
+		replica     string
+		current     string
+		wantPrimary string
+	}{
+		{"READONLY", "z1", "RANDOM"},
+		{"COLUMNSTORE", "z1", "RANDOM"},
+		{"READONLY", "RANDOM", ""},
+		{"FULL", "z1", ""},
+	} {
+		t.Run(tc.replica+"/"+tc.current, func(t *testing.T) {
+			tenant := &v1alpha1.OBTenant{}
+			tenant.Spec.TenantName = "app"
+			tenant.Spec.Pools = []v1alpha1.ResourcePoolSpec{
+				{Zone: "z1", Type: &v1alpha1.LocalityType{Name: "FULL", Replica: 1, IsActive: true}},
+				{Zone: "z2", Type: &v1alpha1.LocalityType{Name: tc.replica, Replica: 1, IsActive: true}},
+			}
+			tenant.Status.TenantRecordInfo.PrimaryZone = tc.current
+			tenant.Status.Pools = []v1alpha1.ResourcePoolStatus{
+				{ZoneList: "z1", Priority: 1, Type: tenant.Spec.Pools[0].Type},
+				{ZoneList: "z2", Type: &v1alpha1.LocalityType{Name: tc.replica, Replica: 1}},
+			}
+			m := &OBTenantManager{OBTenant: tenant}
+			change := m.localityChange()
+			if change.TenantName != "app" || change.Locality != tc.replica+"{1}@z2,FULL{1}@z1" || change.PrimaryZone != tc.wantPrimary {
+				t.Fatalf("unexpected locality change: %+v, want PRIMARY_ZONE %q", change, tc.wantPrimary)
+			}
+		})
+	}
+}

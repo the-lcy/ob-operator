@@ -16,7 +16,6 @@ package obtenant
 import (
 	"encoding/json"
 	"fmt"
-	"reflect"
 	"slices"
 	"time"
 
@@ -456,14 +455,10 @@ func CheckAndApplyPrimaryZone(m *OBTenantManager) tasktypes.TaskError {
 		return errors.Wrapf(err, "Get sql operator when processing priority of tenant %s", tenantName)
 	}
 
-	specPrimaryZone := m.generateSpecPrimaryZone(m.OBTenant.Spec.Pools)
-	specPrimaryZoneMap := m.generatePrimaryZoneMap(specPrimaryZone)
-	statusPrimaryZone := m.generateStatusPrimaryZone(m.OBTenant.Status.Pools)
-	statusPrimaryZoneMap := m.generatePrimaryZoneMap(statusPrimaryZone)
-	if !reflect.DeepEqual(specPrimaryZoneMap, statusPrimaryZoneMap) {
+	if m.hasModifiedPrimaryZone() {
 		tenantSQLParam := model.TenantSQLParam{
 			TenantName:  tenantName,
-			PrimaryZone: specPrimaryZone,
+			PrimaryZone: m.generateSpecPrimaryZone(m.OBTenant.Spec.Pools),
 		}
 		err = oceanbaseOperationManager.SetTenant(m.Ctx, tenantSQLParam)
 		if err != nil {
@@ -473,21 +468,28 @@ func CheckAndApplyPrimaryZone(m *OBTenantManager) tasktypes.TaskError {
 	return nil
 }
 
+func (m *OBTenantManager) localityChange() model.TenantSQLParam {
+	pools := m.OBTenant.Spec.Pools
+	change := model.TenantSQLParam{
+		TenantName: m.OBTenant.Spec.TenantName,
+		Locality:   m.generateLocality(pools),
+	}
+	// Activating a non-FULL replica alongside a single FULL replica would
+	// leave the old explicit PRIMARY_ZONE invalid even for one ALTER.
+	if m.generateSpecPrimaryZone(pools) == primaryZoneRandom && m.hasModifiedPrimaryZone() {
+		change.PrimaryZone = primaryZoneRandom
+	}
+	return change
+}
+
 func CheckAndApplyLocality(m *OBTenantManager) tasktypes.TaskError {
 	tenantName := m.OBTenant.Spec.TenantName
 	oceanbaseOperationManager, err := m.getClusterSysClient()
 	if err != nil {
 		return errors.Wrapf(err, "Get sql operator when prcoessing tenant '%s' locality ", tenantName)
 	}
-	specLocalityMap := m.generateSpecLocalityMap(m.OBTenant.Spec.Pools)
-	statusLocalityMap := m.generateStatusLocalityMap(m.OBTenant.Status.Pools)
-	if !reflect.DeepEqual(specLocalityMap, statusLocalityMap) {
-		locality := m.generateLocality(m.OBTenant.Spec.Pools)
-		tenantSQLParam := model.TenantSQLParam{
-			TenantName: tenantName,
-			Locality:   locality,
-		}
-		err = oceanbaseOperationManager.SetTenant(m.Ctx, tenantSQLParam)
+	if m.hasModifiedLocality() {
+		err = oceanbaseOperationManager.SetTenant(m.Ctx, m.localityChange())
 		if err != nil {
 			return err
 		}

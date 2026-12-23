@@ -14,6 +14,7 @@ package obtenant
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -423,12 +424,19 @@ func (m *OBTenantManager) generateStatusPrimaryZone(pools []v1alpha1.ResourcePoo
 	var primaryZone string
 	zoneMap := make(map[int][]string)
 	var priorityList []int
+	// OceanBase appends omitted zones after all explicit priorities. Only
+	// ignore non-FULL zones strictly below the last FULL priority group.
+	lowestFullPriority := math.MaxInt
 	for _, pool := range pools {
 		if isFullReplicaType(pool.Type) {
-			zones := zoneMap[pool.Priority]
-			zones = append(zones, pool.ZoneList)
-			zoneMap[pool.Priority] = zones
+			lowestFullPriority = min(lowestFullPriority, pool.Priority)
 		}
+	}
+	for _, pool := range pools {
+		if pool.Type == nil || !pool.Type.IsActive || pool.Priority < lowestFullPriority {
+			continue
+		}
+		zoneMap[pool.Priority] = append(zoneMap[pool.Priority], pool.ZoneList)
 	}
 	for priority := range zoneMap {
 		priorityList = append(priorityList, priority)
